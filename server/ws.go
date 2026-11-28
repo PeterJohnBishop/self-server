@@ -42,7 +42,7 @@ var upgrader = websocket.Upgrader{
 			return false
 		}
 		host := u.Hostname()
-		return host == "peterjbishop.dev" || strings.HasSuffix(host, ".peterjbishop.dev")
+		return host == "localhost" || host == "127.0.0.1" || host == "peterjbishop.dev" || strings.HasSuffix(host, ".peterjbishop.dev")
 	},
 }
 
