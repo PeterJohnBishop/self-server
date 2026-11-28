@@ -26,7 +26,7 @@ After updates:
 
 ```bash
 docker build -t peterjbishop/go-ws-api:vX.X .
-docker push peterjbishop/go-ws-api:vX.X
+docker push peterjbishop/go-ws-api:vX.X 
 
 # UPDATE THE DOCKERFILE ON THE SERVER!!!!
 
