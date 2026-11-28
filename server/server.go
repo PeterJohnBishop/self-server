@@ -11,5 +11,6 @@ func ServeGin() {
 		})
 	})
 	AddWebsocket(router)
+	AddWebhookRoutes(router)
 	router.Run()
 }
