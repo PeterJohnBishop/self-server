@@ -13,10 +13,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// Default n8n destination
-var defaultTargetBase = getEnv("DEFAULT_N8N_WEBHOOK", "http://n8n:5678/webhook")
+// Default n8n destination on internal Docker network
+var defaultTargetBase = getEnv("DEFAULT_N8N_WEBHOOK", "http://n8n:5678")
 
-// Restrict arbitrary SSRF targets
+// Restrict arbitrary SSRF targets when ?target= is used
 var allowedForwardHosts = map[string]bool{
 	"n8n":                  true,
 	"n8n.peterjbishop.dev": true,
@@ -36,17 +36,40 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-func webhookProxyHandler(c *gin.Context) {
-	// Read raw body once so signatures remain intact when forwarded
+// hookInspectHandler logs headers, query params, and the raw payload without forwarding anywhere.
+func hookInspectHandler(c *gin.Context) {
 	rawBody, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
 		return
 	}
 
-	// Determine destination URL
-	// Option A: Explicit ?target=https://n8n.peterjbishop.dev/webhook/my-flow
-	// Option B: Default n8n base + wildcard path (/hook/resend -> http://n8n:5678/webhook/resend)
+	log.Printf("[HOOK INSPECT] %s %s | Content-Type: %s | Bytes: %d\nHeaders: %v\nPayload: %s",
+		c.Request.Method,
+		c.Request.URL.RequestURI(),
+		c.GetHeader("Content-Type"),
+		len(rawBody),
+		c.Request.Header,
+		string(rawBody),
+	)
+
+	c.JSON(http.StatusOK, gin.H{
+		"inspected": true,
+		"forwarded": false,
+		"method":    c.Request.Method,
+		"path":      c.Request.URL.Path,
+		"bytes":     len(rawBody),
+	})
+}
+
+// webhookProxyHandler logs the payload and forwards /webhook/*path and /webhook-test/*path to n8n.
+func webhookProxyHandler(c *gin.Context) {
+	rawBody, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+		return
+	}
+
 	targetParam := c.Query("target")
 	var destURL *url.URL
 
@@ -62,8 +85,8 @@ func webhookProxyHandler(c *gin.Context) {
 		}
 		destURL = parsed
 	} else {
-		subPath := c.Param("path") // includes leading slash, e.g., "/resend"
-		parsed, err := url.Parse(strings.TrimRight(defaultTargetBase, "/") + subPath)
+		// Preserve the full incoming path (/webhook/resend or /webhook-test/resend)
+		parsed, err := url.Parse(strings.TrimRight(defaultTargetBase, "/") + c.Request.URL.Path)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid default target"})
 			return
@@ -83,8 +106,7 @@ func webhookProxyHandler(c *gin.Context) {
 	}
 	destURL.RawQuery = q.Encode()
 
-	// Intercept / Inspect Payload
-	log.Printf("[WEBHOOK INTERCEPT] %s -> %s | Content-Type: %s | Bytes: %d\nPayload: %s",
+	log.Printf("[WEBHOOK FORWARD] %s -> %s | Content-Type: %s | Bytes: %d\nPayload: %s",
 		c.Request.Method,
 		destURL.String(),
 		c.GetHeader("Content-Type"),
@@ -92,17 +114,6 @@ func webhookProxyHandler(c *gin.Context) {
 		string(rawBody),
 	)
 
-	// Optional: If ?intercept_only=true is passed, capture and return 200 without forwarding to n8n
-	if c.Query("intercept_only") == "true" {
-		c.JSON(http.StatusOK, gin.H{
-			"intercepted": true,
-			"forwarded":   false,
-			"bytes":       len(rawBody),
-		})
-		return
-	}
-
-	// Build upstream request with original headers and raw body
 	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, destURL.String(), bytes.NewReader(rawBody))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build upstream request"})
@@ -110,7 +121,6 @@ func webhookProxyHandler(c *gin.Context) {
 	}
 
 	for key, values := range c.Request.Header {
-		// Skip hop-by-hop headers; let Go's http.Client set Host and Content-Length
 		if strings.EqualFold(key, "Host") || strings.EqualFold(key, "Content-Length") || strings.EqualFold(key, "Connection") {
 			continue
 		}
@@ -119,7 +129,6 @@ func webhookProxyHandler(c *gin.Context) {
 		}
 	}
 
-	// 5. Execute forward request and relay n8n's exact status & response body back to the provider
 	resp, err := forwardClient.Do(req)
 	if err != nil {
 		log.Printf("[WEBHOOK FORWARD ERROR] %v", err)
@@ -136,12 +145,13 @@ func webhookProxyHandler(c *gin.Context) {
 }
 
 func AddWebhookRoutes(r *gin.Engine) {
+	// Inspect-only endpoints (logs headers & payload, returns 200 OK without forwarding)
+	r.Any("/hook", hookInspectHandler)
+	r.Any("/hook/*path", hookInspectHandler)
+
 	// https://api.peterjbishop.dev/webhook/resend -> http://n8n:5678/webhook/resend
 	r.Any("/webhook/*path", webhookProxyHandler)
 
 	// https://api.peterjbishop.dev/webhook-test/resend -> http://n8n:5678/webhook-test/resend
-	r.Any("/webhook-test/*path", func(c *gin.Context) {
-		c.Request.URL.Path = "/webhook-test" + c.Param("path")
-		webhookProxyHandler(c)
-	})
+	r.Any("/webhook-test/*path", webhookProxyHandler)
 }
